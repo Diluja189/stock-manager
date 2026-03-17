@@ -6,6 +6,7 @@ export default function ForgotPassword() {
   const [email, setEmail] = useState("");
   const [error, setError] = useState("");
   const [isSent, setIsSent] = useState(false);
+  const [resetLink, setResetLink] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const navigate = useNavigate();
 
@@ -18,18 +19,34 @@ export default function ForgotPassword() {
     return "";
   }
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const err = validate();
     setError(err);
     if (err) return;
 
     setIsLoading(true);
-    // Simulate API call
-    setTimeout(() => {
+
+    try {
+      const response = await fetch("http://localhost:5000/api/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim() }),
+      });
+
+      const data = await response.json();
       setIsLoading(false);
-      setIsSent(true);
-    }, 1500);
+
+      if (response.ok) {
+        setResetLink(data.resetLink);
+        setIsSent(true);
+      } else {
+        setError(data.error || "Unable to send reset email.");
+      }
+    } catch (err) {
+      setIsLoading(false);
+      setError("Unable to connect to server. Is the backend running?");
+    }
   }
 
   return (
@@ -52,7 +69,7 @@ export default function ForgotPassword() {
           <div className="login-welcome">
             <h2 className="login-welcome-title">Check your email</h2>
             <p className="login-welcome-sub">
-              We've sent a password reset link to <strong>{email}</strong>.
+              We've sent a password reset link to <strong>{email}</strong>. Please check your inbox (and spam folder).
             </p>
             <div style={{ marginTop: "2rem" }}>
               <Link to="/login" className="login-forgot" style={{ textAlign: "center", display: "block" }}>

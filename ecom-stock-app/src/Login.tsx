@@ -244,6 +244,13 @@ export default function Login({ onLogin }: LoginProps) {
               </>
             )}
           </button>
+          
+          <div style={{ textAlign: "center", marginTop: "1rem" }}>
+            <span style={{ fontSize: "14px", color: "var(--login-muted)" }}>Don't have an account? </span>
+            <Link to="/register" className="login-forgot" style={{ display: "inline-block", marginTop: 0 }}>
+              Sign Up
+            </Link>
+          </div>
         </form>
 
         <p className="login-footer">Protected by end-to-end encryption &middot; Admin access only</p>

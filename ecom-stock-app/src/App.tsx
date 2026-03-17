@@ -2,9 +2,12 @@ import React, { useMemo, useState, useEffect } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import Login from "./Login";
 import ForgotPassword from "./ForgotPassword";
+import ResetPassword from "./ResetPassword";
+import Register from "./Register";
 import UserDashboard from "./UserDashboard";
 import Sidebar from "./Sidebar";
 import Header from "./Header";
+import axios from "axios";
 
 const API_URL = "http://localhost:5000/api";
 
@@ -330,12 +333,13 @@ function DashboardView({ onLogout }: { onLogout: () => void }) {
 
   const fetchData = async () => {
     try {
-      const [pRes, partyRes, orderRes, moveRes, ledgerRes] = await Promise.all([
+      const [pRes, partyRes, orderRes, moveRes, ledgerRes, purRes] = await Promise.all([
         fetch(`${API_URL}/products`),
         fetch(`${API_URL}/parties`),
         fetch(`${API_URL}/orders`),
         fetch(`${API_URL}/movements`),
-        fetch(`${API_URL}/ledger`)
+        fetch(`${API_URL}/ledger`),
+        fetch(`${API_URL}/purchases`)
       ]);
       
       const pData = await pRes.json();
@@ -343,6 +347,7 @@ function DashboardView({ onLogout }: { onLogout: () => void }) {
       const orderData = await orderRes.json();
       const moveData = await moveRes.json();
       const ledgerData = await ledgerRes.json();
+      const purData = await purRes.json();
 
       setProducts(pData.map((p: any) => ({
         ...p,
@@ -363,6 +368,12 @@ function DashboardView({ onLogout }: { onLogout: () => void }) {
         ...o,
         customerId: o.customer_id,
         dateISO: o.date_iso
+      })));
+      setPurchases(purData.map((pu: any) => ({
+        ...pu,
+        supplierId: pu.supplier_id,
+        billNo: pu.bill_no,
+        dateISO: pu.date_iso
       })));
       setMovements(moveData.map((m: any) => ({
         ...m,
@@ -495,9 +506,23 @@ function DashboardView({ onLogout }: { onLogout: () => void }) {
     }
   }
 
-  function deleteProduct(id: string) {
-    setProducts((prev) => prev.filter((p) => p.id !== id));
-    setMovements((prev) => prev.filter((m) => m.productId !== id));
+  async function deleteProduct(id: string) {
+    try {
+      const res = await fetch(`${API_URL}/products/${id}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        setProducts((prev) => prev.filter((p) => p.id !== id));
+        setMovements((prev) => prev.filter((m) => m.productId !== id));
+        fetchData(); // Make sure data is completely reloaded after delete
+      } else {
+        const errorData = await res.json();
+        alert("Failed to delete product: " + (errorData.error || "Unknown error"));
+      }
+    } catch (err) {
+      console.error("Failed to delete product:", err);
+      alert("Failed to delete product. Check if server is running.");
+    }
   }
 
   // ---------- Inventory: Stock Adjustment ----------
@@ -509,21 +534,32 @@ function DashboardView({ onLogout }: { onLogout: () => void }) {
     setAdjustOpen(true);
   }
 
-  function applyAdjust() {
+  async function applyAdjust() {
     const p = productById.get(adjustForm.productId);
     if (!p) return;
     const qty = Number(adjustForm.qty) || 0;
     if (qty === 0) return;
 
-    setProducts((prev) =>
-      prev.map((x) => (x.id === p.id ? { ...x, stock: Math.max(0, x.stock + qty) } : x))
-    );
-    setMovements((prev) => [
-      { id: uid("m"), productId: p.id, type: "ADJUST", qty, note: adjustForm.note || "Stock adjustment", dateISO: new Date().toISOString() },
-      ...prev,
-    ]);
+    const newMovement = {
+      id: uid("m"),
+      productId: p.id,
+      type: "ADJUST",
+      qty,
+      note: adjustForm.note || "Stock adjustment",
+      dateISO: new Date().toISOString()
+    };
 
-    setAdjustOpen(false);
+    try {
+      const res = await axios.post(`${API_URL}/adjust`, newMovement);
+      if (res.status === 201) {
+        // Fetch new data to ensure it persists and reflects reality
+        fetchData();
+        setAdjustOpen(false);
+      }
+    } catch (err: any) {
+      console.error("Failed to apply stock adjustment:", err);
+      alert("Failed to save stock adjustment: " + (err.response?.data?.error || err.message));
+    }
   }
 
   // ---------- Purchases: Create ----------
@@ -575,7 +611,7 @@ function DashboardView({ onLogout }: { onLogout: () => void }) {
     setPurchaseForm((prev) => ({ ...prev, lines: prev.lines.filter((_, i) => i !== idx) }));
   }
 
-  function savePurchase() {
+  async function savePurchase() {
     if (!purchaseForm.supplierId || purchaseForm.lines.length === 0) return;
 
     const normalizedLines = purchaseForm.lines
@@ -584,7 +620,7 @@ function DashboardView({ onLogout }: { onLogout: () => void }) {
 
     if (normalizedLines.length === 0) return;
 
-    const newPurchase: Purchase = {
+    const newPurchase = {
       id: uid("pu"),
       supplierId: purchaseForm.supplierId,
       billNo: purchaseForm.billNo.trim() || `BILL-${Math.floor(100 + Math.random() * 900)}`,
@@ -593,32 +629,16 @@ function DashboardView({ onLogout }: { onLogout: () => void }) {
       lines: normalizedLines,
     };
 
-    setPurchases((prev) => [newPurchase, ...prev]);
-
-    if (purchaseForm.status === "Received") {
-      // stock IN for each line
-      setProducts((prev) =>
-        prev.map((p) => {
-          const sumIn = normalizedLines.filter((l) => l.productId === p.id).reduce((s, l) => s + l.qty, 0);
-          return sumIn > 0 && p.trackInventory ? { ...p, stock: p.stock + sumIn } : p;
-        })
-      );
-      setMovements((prev) => [
-        ...normalizedLines
-          .map((l) => ({
-            id: uid("m"),
-            productId: l.productId,
-            type: "IN" as const,
-            qty: l.qty,
-            note: `Purchase ${newPurchase.billNo}`,
-            dateISO: purchaseForm.dateISO,
-          }))
-          .reverse(),
-        ...prev,
-      ]);
+    try {
+      const res = await axios.post(`${API_URL}/purchases`, newPurchase);
+      if (res.status === 201) {
+        fetchData();
+        setPurchaseModalOpen(false);
+      }
+    } catch (err: any) {
+      console.error("Failed to save purchase:", err);
+      alert("Failed to save purchase: " + (err.response?.data?.error || err.message));
     }
-
-    setPurchaseModalOpen(false);
   }
 
   // ---------- Orders: Create (simple) ----------
@@ -2000,6 +2020,8 @@ export default function App() {
           element={isLoggedIn ? <Navigate to="/" /> : <Login onLogin={handleLogin} />} 
         />
         <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/reset-password/:token" element={<ResetPassword />} />
+        <Route path="/register" element={<Register />} />
         
         <Route 
           path="/" 
