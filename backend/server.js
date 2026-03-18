@@ -11,7 +11,7 @@ const PORT = process.env.PORT || 5000;
 
 const crypto = require('crypto');
 const nodemailer = require('nodemailer');
-const resetTokens = new Map(); // Store tokens in-memory for testing: token -> { email, expiresAt }
+const bcrypt = require('bcrypt');
 
 // Setup Nodemailer transporter
 const transporter = nodemailer.createTransport({
@@ -26,10 +26,21 @@ const transporter = nodemailer.createTransport({
 app.post('/api/login', async (req, res) => {
     const { email, password } = req.body;
     try {
-        const [rows] = await db.query('SELECT * FROM users WHERE email = ? AND password = ?', [email, password]);
+        const [rows] = await db.query('SELECT * FROM users WHERE email = ?', [email]);
         if (rows.length > 0) {
             const user = rows[0];
-            return res.json({ role: user.role, email: user.email, name: user.name });
+            let isMatch = false;
+            
+            // support existing plaintext and new bcrypt passions
+            if (user.password.startsWith('$2a$') || user.password.startsWith('$2b$')) {
+                isMatch = await bcrypt.compare(password, user.password);
+            } else {
+                isMatch = (user.password === password);
+            }
+            
+            if (isMatch) {
+                return res.json({ role: user.role, email: user.email, name: user.name });
+            }
         }
         res.status(401).json({ error: "Invalid credentials" });
     } catch (err) {
@@ -37,7 +48,7 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
-app.post('/api/forgot-password', async (req, res) => {
+app.post('/api/send-otp', async (req, res) => {
     const { email } = req.body;
     try {
         const [rows] = await db.query('SELECT id FROM users WHERE email = ?', [email]);
@@ -45,41 +56,58 @@ app.post('/api/forgot-password', async (req, res) => {
             return res.status(404).json({ error: 'Email not found.' });
         }
         
-        const token = crypto.randomBytes(20).toString('hex');
-        const expiresAt = Date.now() + 3600000; // 1 hour expiry
-        resetTokens.set(token, { email, expiresAt });
-        const resetLink = `http://localhost:5173/reset-password/${token}`;
+        // Generate a 6-digit OTP
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        // Set expiry to 10 minutes from now
+        const expiryTime = new Date(Date.now() + 10 * 60000);
+        const mysqlDate = expiryTime.toISOString().slice(0, 19).replace('T', ' '); 
         
-        // Send actual email using Nodemailer
+        await db.query('UPDATE users SET otp = ?, otp_expiry = ? WHERE email = ?', [otp, mysqlDate, email]);
+
         const mailOptions = {
             from: process.env.EMAIL_USER,
             to: email,
-            subject: 'Password Reset - Stock Manager',
-            text: `You requested a password reset for your Stock Manager account.\n\nPlease click on the following link, or paste this into your browser to complete the process:\n\n${resetLink}\n\nIf you did not request this, please ignore this email and your password will remain unchanged.\n`
+            subject: 'Password Reset OTP - Stock Manager',
+            text: `Your OTP for password reset is: ${otp}\n\nThis OTP is valid for 10 minutes.\nIf you did not request this, please ignore this email.\n`
         };
 
         if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
             await transporter.sendMail(mailOptions);
         } else {
-             console.log(`[Email Mock due to missing .env credentials] Reset Link: ${resetLink}`);
+             console.log(`[Email Mock due to missing .env credentials] OTP: ${otp}`);
         }
 
-        res.json({ message: 'Reset email sent.' });
+        res.json({ message: 'OTP sent to email.' });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
 
-app.post('/api/reset-password', async (req, res) => {
-    const { token, newPassword } = req.body;
+app.post('/api/verify-otp', async (req, res) => {
+    const { email, otp, newPassword } = req.body;
     try {
-        const resetData = resetTokens.get(token);
-        if (!resetData || resetData.expiresAt < Date.now()) {
-            return res.status(400).json({ error: 'Invalid or expired token.' });
+        const [rows] = await db.query('SELECT id, otp, otp_expiry FROM users WHERE email = ?', [email]);
+        if (rows.length === 0) {
+            return res.status(404).json({ error: 'User not found.' });
         }
         
-        await db.query('UPDATE users SET password = ? WHERE email = ?', [newPassword, resetData.email]);
-        resetTokens.delete(token); // Invalidate token after use
+        const user = rows[0];
+        const now = new Date();
+        const expiry = new Date(user.otp_expiry + "Z"); // MySQL stores in UTC basically since we save ISO sliced
+        
+        // Verify OTP existence, match, and expiration
+        const isValidDate = !isNaN(expiry.getTime()); 
+        
+        if (!user.otp || user.otp !== otp || !isValidDate || now > expiry) {
+            return res.status(400).json({ error: 'Invalid or expired OTP.' });
+        }
+        
+        // Hash the new password
+        const salt = await bcrypt.genSalt(10);
+        const hashedPassword = await bcrypt.hash(newPassword, salt);
+        
+        // Update password and invalidate the OTP
+        await db.query('UPDATE users SET password = ?, otp = NULL, otp_expiry = NULL WHERE email = ?', [hashedPassword, email]);
         
         res.json({ message: 'Password reset successful.' });
     } catch (err) {
@@ -114,10 +142,13 @@ app.post('/api/register', async (req, res) => {
             }
         }
 
+        const salt = await bcrypt.genSalt(10);
+        const hashedPassword = await bcrypt.hash(password, salt);
+
         const id = `u_${Date.now()}`;
         await db.query(
             'INSERT INTO users (id, name, email, password, role) VALUES (?, ?, ?, ?, ?)',
-            [id, name, email, password, userRole]
+            [id, name, email, hashedPassword, userRole]
         );
         res.status(201).json({ message: 'User created successfully', id, role: userRole });
     } catch (err) {
